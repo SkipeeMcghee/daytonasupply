@@ -1,5 +1,7 @@
 # Redirect HTTP to HTTPS (works with reverse proxies/nginx)
 RewriteEngine On
+# Internal application data must never be served directly over HTTP.
+RewriteRule ^data(?:/|$) - [F,L]
 RewriteCond %{HTTPS} !=on
 RewriteCond %{HTTP:X-Forwarded-Proto} !https
 RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]

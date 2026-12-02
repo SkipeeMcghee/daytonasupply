@@ -37,7 +37,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     "Please click the link below to set a new password. This link will expire in one hour.\n\n" .
                     $resetUrl . "\n\n" .
                     "If you did not request a password reset, you can ignore this email.";
-            sendEmail($customer['email'], 'Password Reset Request', $body);
+            sendEmail($customer['email'], 'Password Reset Request', $body, null, [
+                'event_type' => 'password_reset',
+                'customer_id' => (int)$customer['id'],
+            ]);
         }
         // Display generic message regardless of whether the email exists
         $message = 'If the email you provided is registered with us, a password reset link has been sent.';

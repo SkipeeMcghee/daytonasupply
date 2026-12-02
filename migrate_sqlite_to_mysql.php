@@ -63,6 +63,17 @@ try {
     ]);
     echo "Copying products...\n";
     copyTable($sqlite, $mysql, 'products', ['id','name','description','price']);
+    $hasEmailLogs = (int)$sqlite->query(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'email_logs'"
+    )->fetchColumn() === 1;
+    if ($hasEmailLogs) {
+        echo "Copying email logs...\n";
+        copyTable($sqlite, $mysql, 'email_logs', [
+            'id', 'created_at', 'completed_at', 'to_email', 'reply_to', 'from_email',
+            'subject', 'body_text', 'event_type', 'customer_id', 'order_id', 'status',
+            'transport', 'attempt_number', 'parent_log_id', 'error_message'
+        ]);
+    }
     echo "Copying orders...\n";
     copyTable($sqlite, $mysql, 'orders', ['id','customer_id','status','total','created_at','archived']);
     echo "Copying order_items...\n";

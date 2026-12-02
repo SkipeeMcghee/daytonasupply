@@ -48,7 +48,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $body .= $message . "\n\n--\nThis message was sent from the site contact form.";
 
     // Pass the user's email as Reply-To so the team can reply directly
-    $sent = sendEmail($company, '[Contact] ' . $subject, $body, $from);
+    $sent = sendEmail($company, '[Contact] ' . $subject, $body, $from, [
+        'event_type' => 'contact_form',
+        'customer_id' => (int)$customer['id'],
+    ]);
         if ($sent) {
             $success = true;
             // rotate CSRF token to avoid resubmit

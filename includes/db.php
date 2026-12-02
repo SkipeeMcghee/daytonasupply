@@ -627,11 +627,39 @@ function initDatabase(PDO $db): void
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         customer_id INTEGER NOT NULL,
         status TEXT NOT NULL,
-    total REAL NOT NULL,
-    po_number TEXT,
+        total REAL NOT NULL,
+        po_number TEXT,
         created_at TEXT NOT NULL,
+        archived INTEGER DEFAULT 0,
+        manager_note TEXT NULL,
+        decision_request_token TEXT NULL,
+        decision_email_status TEXT DEFAULT "pending",
         FOREIGN KEY(customer_id) REFERENCES customers(id)
     )');
+    $db->exec('CREATE TABLE IF NOT EXISTS email_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        completed_at TEXT NULL,
+        to_email TEXT NOT NULL,
+        reply_to TEXT NULL,
+        from_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT "general",
+        customer_id INTEGER NULL,
+        order_id INTEGER NULL,
+        status TEXT NOT NULL DEFAULT "pending",
+        transport TEXT NOT NULL DEFAULT "none",
+        attempt_number INTEGER NOT NULL DEFAULT 1,
+        parent_log_id INTEGER NULL,
+        error_message TEXT NULL
+    )');
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_email_logs_created ON email_logs(created_at, id)');
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_email_logs_to_email ON email_logs(to_email)');
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_email_logs_event_created ON email_logs(event_type, created_at)');
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_email_logs_status_created ON email_logs(status, created_at)');
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_email_logs_customer_created ON email_logs(customer_id, created_at)');
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_email_logs_order_created ON email_logs(order_id, created_at)');
     $db->exec('CREATE TABLE IF NOT EXISTS order_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         order_id INTEGER NOT NULL,

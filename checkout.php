@@ -92,10 +92,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $message = 'An error occurred while placing your order. Please try again or contact support.';
         $orderId = null;
     }
+    $orderCustomer = getCustomerById((int)$customer['id']) ?: $customer;
+    $customerIdentity = formatCustomerIdentity($orderCustomer);
+    $customerEmail = trim((string)($orderCustomer['email'] ?? $customer['email'] ?? ''));
     // Prepare email to company
     $body = "A new purchase order has been placed.\n\n" .
             ( !empty($orderId) ? "Order ID: {$orderId}\n" : "Order ID: (not created)\n" ) .
-            "Customer: {$customer['name']} ({$customer['email']})\n" .
+            "Customer: {$customerIdentity} ({$customerEmail})\n" .
             ( !empty($poNumber) ? "PO Number: {$poNumber}\n" : "" ) .
             "\n" .
             "Items:\n" . implode("\n", $itemsDesc) . "\n\n" .
@@ -110,7 +113,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($companyEmail) {
             $subject = 'New Purchase Order #' . $orderId;
             if (!empty($poNumber)) $subject .= ' (PO: ' . $poNumber . ')';
-            sendEmail($companyEmail, $subject, $body);
+            sendEmail($companyEmail, $subject, $body, null, [
+                'event_type' => 'order_submitted',
+                'customer_id' => (int)$customer['id'],
+                'order_id' => (int)$orderId,
+            ]);
         }
         // Clear cart
         $_SESSION['cart'] = [];

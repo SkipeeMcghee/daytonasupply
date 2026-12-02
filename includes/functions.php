@@ -20,7 +20,10 @@ function setCustomerVerifiedStatus(int $customerId, bool $verified): void {
         $body = $verified
             ? "Hello $name,\n\nYour Daytona Supply account has been verified. You can now place orders."
             : "Hello $name,\n\nYour Daytona Supply account has been unverified. Please contact support if you have questions.";
-        sendEmail($email, $subject, $body);
+        sendEmail($email, $subject, $body, null, [
+            'event_type' => $verified ? 'account_verified' : 'account_unverified',
+            'customer_id' => $customerId,
+        ]);
     }
 }
 /**
@@ -200,6 +203,19 @@ function getAllProducts(bool $includeInventory = false): array
         @file_put_contents(__DIR__ . '/../data/cache_products.json', json_encode($products), LOCK_EX);
     }
     return $products;
+}
+
+/**
+ * Build a display-safe customer/business label with a single fallback rule.
+ */
+function formatCustomerIdentity(array $customer): string
+{
+    $name = trim((string)($customer['name'] ?? $customer['customer_name'] ?? ''));
+    $business = trim((string)($customer['business_name'] ?? ''));
+    if ($business !== '' && strcasecmp($business, $name) !== 0) {
+        return $name !== '' ? $name . ' — ' . $business : $business;
+    }
+    return $name;
 }
 
 /**
@@ -625,17 +641,102 @@ function createOrder(int $customerId, array $cart, float $taxAmount = 0.0, ?stri
 }
 
 /**
- * Send an email using PHP's mail() function.  A default
- * From/Reply-To header is derived from COMPANY_EMAIL.  If
- * mail() is disabled in the environment the @ operator will
- * suppress warnings.  In a production system consider using
- * a proper SMTP library instead.
- *
- * @param string $to Recipient email address
- * @param string $subject Email subject
- * @param string $message Email body
+ * Create/upgrade the append-only automated email history table.
  */
-function sendEmail(string $to, string $subject, string $message, ?string $replyTo = null): bool
+function ensureEmailLogsSchema(PDO $db): void
+{
+    $driver = (string)$db->getAttribute(PDO::ATTR_DRIVER_NAME);
+    if ($driver === 'sqlite') {
+        $db->exec('CREATE TABLE IF NOT EXISTS email_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed_at TEXT NULL,
+            to_email TEXT NOT NULL,
+            reply_to TEXT NULL,
+            from_email TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body_text TEXT NOT NULL,
+            event_type TEXT NOT NULL DEFAULT "general",
+            customer_id INTEGER NULL,
+            order_id INTEGER NULL,
+            status TEXT NOT NULL DEFAULT "pending",
+            transport TEXT NOT NULL DEFAULT "none",
+            attempt_number INTEGER NOT NULL DEFAULT 1,
+            parent_log_id INTEGER NULL,
+            error_message TEXT NULL
+        )');
+        $indexes = [
+            'idx_email_logs_created' => 'created_at, id',
+            'idx_email_logs_to_email' => 'to_email',
+            'idx_email_logs_event_created' => 'event_type, created_at',
+            'idx_email_logs_status_created' => 'status, created_at',
+            'idx_email_logs_customer_created' => 'customer_id, created_at',
+            'idx_email_logs_order_created' => 'order_id, created_at',
+        ];
+        foreach ($indexes as $name => $columns) {
+            $db->exec('CREATE INDEX IF NOT EXISTS ' . $name . ' ON email_logs(' . $columns . ')');
+        }
+        return;
+    }
+
+    $db->exec("CREATE TABLE IF NOT EXISTS email_logs (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        completed_at DATETIME NULL,
+        to_email VARCHAR(255) NOT NULL,
+        reply_to VARCHAR(255) NULL,
+        from_email VARCHAR(255) NOT NULL,
+        subject TEXT NOT NULL,
+        body_text MEDIUMTEXT NOT NULL,
+        event_type VARCHAR(64) NOT NULL DEFAULT 'general',
+        customer_id INT NULL,
+        order_id INT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'pending',
+        transport VARCHAR(16) NOT NULL DEFAULT 'none',
+        attempt_number INT NOT NULL DEFAULT 1,
+        parent_log_id BIGINT NULL,
+        error_message TEXT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $existingIndexes = [];
+    foreach ($db->query('SHOW INDEX FROM email_logs')->fetchAll(PDO::FETCH_ASSOC) as $index) {
+        $existingIndexes[(string)$index['Key_name']] = true;
+    }
+    $indexes = [
+        'idx_email_logs_created' => 'created_at, id',
+        'idx_email_logs_to_email' => 'to_email(191)',
+        'idx_email_logs_event_created' => 'event_type, created_at',
+        'idx_email_logs_status_created' => 'status, created_at',
+        'idx_email_logs_customer_created' => 'customer_id, created_at',
+        'idx_email_logs_order_created' => 'order_id, created_at',
+    ];
+    foreach ($indexes as $name => $columns) {
+        if (!isset($existingIndexes[$name])) {
+            $db->exec('CREATE INDEX ' . $name . ' ON email_logs(' . $columns . ')');
+        }
+    }
+}
+
+/**
+ * Remove credential-bearing token query parameters before email bodies are
+ * persisted or written to logs.
+ */
+function redactEmailTokens(string $message): string
+{
+    return (string)preg_replace('/([?&]token=)[^&\s<>"\']+/iu', '$1[REDACTED]', $message);
+}
+
+/**
+ * Send an email and persist a best-effort dispatch record before transport.
+ *
+ * @param array<string,mixed> $context
+ */
+function sendEmail(
+    string $to,
+    string $subject,
+    string $message,
+    ?string $replyTo = null,
+    array $context = []
+): bool
 {
     /*
      * This helper attempts to send email using PHPMailer if it is available.
@@ -646,17 +747,81 @@ function sendEmail(string $to, string $subject, string $message, ?string $replyT
      * back to PHP's built‑in mail() function.
      */
     $from = getenv('COMPANY_EMAIL') ?: 'packinggenerals@gmail.com';
-    // Try PHPMailer if the class exists
+    $eventType = normalizeScalar($context['event_type'] ?? 'general', 64, 'general');
+    $customerId = isset($context['customer_id']) ? (int)$context['customer_id'] : null;
+    $orderId = isset($context['order_id']) ? (int)$context['order_id'] : null;
+    $attemptNumber = max(1, (int)($context['attempt_number'] ?? 1));
+    $parentLogId = isset($context['parent_log_id']) ? (int)$context['parent_log_id'] : null;
+    $customerId = $customerId && $customerId > 0 ? $customerId : null;
+    $orderId = $orderId && $orderId > 0 ? $orderId : null;
+    $parentLogId = $parentLogId && $parentLogId > 0 ? $parentLogId : null;
+    $safeReplyTo = !empty($replyTo) && filter_var($replyTo, FILTER_VALIDATE_EMAIL) ? $replyTo : null;
+    $safeBody = redactEmailTokens($message);
+
+    $logId = null;
+    $finishLog = function (string $status, string $transport, ?string $error = null) use (&$logId): void {
+        if ($logId === null) return;
+        try {
+            $db = getDb();
+            $stmt = $db->prepare(
+                'UPDATE email_logs
+                 SET status = :status, transport = :transport, error_message = :error_message,
+                     completed_at = :completed_at
+                 WHERE id = :id'
+            );
+            $stmt->execute([
+                ':status' => $status,
+                ':transport' => $transport,
+                ':error_message' => $error,
+                ':completed_at' => date('Y-m-d H:i:s'),
+                ':id' => $logId,
+            ]);
+        } catch (Throwable $logError) {
+            error_log('sendEmail: unable to finalize email log ' . $logId . ': ' . $logError->getMessage());
+        }
+    };
+    try {
+        $db = getDb();
+        ensureEmailLogsSchema($db);
+        $stmt = $db->prepare(
+            'INSERT INTO email_logs(
+                to_email, reply_to, from_email, subject, body_text, event_type,
+                customer_id, order_id, status, transport, attempt_number,
+                parent_log_id
+             ) VALUES(
+                :to_email, :reply_to, :from_email, :subject, :body_text, :event_type,
+                :customer_id, :order_id, :status, :transport, :attempt_number,
+                :parent_log_id
+             )'
+        );
+        $stmt->execute([
+            ':to_email' => $to,
+            ':reply_to' => $safeReplyTo,
+            ':from_email' => $from,
+            ':subject' => $subject,
+            ':body_text' => $safeBody,
+            ':event_type' => $eventType,
+            ':customer_id' => $customerId,
+            ':order_id' => $orderId,
+            ':status' => 'pending',
+            ':transport' => 'none',
+            ':attempt_number' => $attemptNumber,
+            ':parent_log_id' => $parentLogId,
+        ]);
+        $logId = (int)$db->lastInsertId();
+    } catch (Throwable $logError) {
+        error_log('sendEmail: unable to create email log: ' . $logError->getMessage());
+    }
+
+    $fallbackReason = null;
     if (class_exists('\\PHPMailer\\PHPMailer\\PHPMailer')) {
         try {
             $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
-            // Use SMTP if host specified, otherwise use PHP mail
             $smtpHost = getenv('SMTP_HOST');
             if ($smtpHost) {
                 $mailer->isSMTP();
                 $mailer->Host = $smtpHost;
                 $mailer->Port = getenv('SMTP_PORT') ?: 25;
-                // Enable SMTPAuth only if user/password provided
                 $user = getenv('SMTP_USER');
                 $pass = getenv('SMTP_PASS');
                 if ($user && $pass) {
@@ -673,23 +838,19 @@ function sendEmail(string $to, string $subject, string $message, ?string $replyT
             $mailer->Encoding = '8bit';
             $mailer->setFrom($from, 'Daytona Supply');
             $mailer->addAddress($to);
-            // If a valid reply-to address was supplied, add it so replies go to the user
-            if (!empty($replyTo) && filter_var($replyTo, FILTER_VALIDATE_EMAIL)) {
-                $mailer->addReplyTo($replyTo);
-            }
+            if ($safeReplyTo !== null) $mailer->addReplyTo($safeReplyTo);
             $mailer->Subject = $subject;
             $mailer->Body = $message;
-            // Attempt to send
             $mailer->send();
+            $finishLog('sent', $smtpHost ? 'smtp' : 'php_mail');
             return true;
         } catch (\PHPMailer\PHPMailer\Exception $e) {
-            error_log('PHPMailer error: ' . $e->getMessage());
-            // Fall through to built‑in mail() fallback
+            $fallbackReason = redactEmailTokens($e->getMessage());
+            error_log('PHPMailer error: ' . $fallbackReason);
         }
     }
-    // Fallback to PHP mail()
-    // Use the supplied reply-to if valid, otherwise keep Reply-To as the company address
-    $effectiveReply = (!empty($replyTo) && filter_var($replyTo, FILTER_VALIDATE_EMAIL)) ? $replyTo : $from;
+
+    $effectiveReply = $safeReplyTo ?? $from;
     $headers = 'From: ' . $from . "\r\n"
              . 'Reply-To: ' . $effectiveReply . "\r\n"
              . 'MIME-Version: 1.0' . "\r\n"
@@ -697,32 +858,41 @@ function sendEmail(string $to, string $subject, string $message, ?string $replyT
              . 'Content-Transfer-Encoding: 8bit' . "\r\n"
              . 'X-Mailer: PHP/' . phpversion();
     $success = @mail($to, $subject, $message, $headers);
-    if (!$success) {
-        error_log('sendEmail: Failed sending to ' . $to . ' subject "' . $subject . '"');
-        // Development fallback: when running locally (CLI) or when the
-        // environment explicitly opts-in, write the email to disk so tests
-        // and developers can inspect the message and the app can continue
-        // as if the email was delivered. This avoids hard failures when a
-        // local mail transport is not available.
-        $appEnv = getenv('APP_ENV') ?: null;
-        if (php_sapi_name() === 'cli' || $appEnv === 'development' || getenv('EMAIL_DEV_OUT')) {
-            $outDir = __DIR__ . '/../data/emails';
-            if (!is_dir($outDir)) {
-                @mkdir($outDir, 0777, true);
-            }
-            try {
-                $filename = $outDir . '/email_' . date('Ymd_His') . '_' . bin2hex(random_bytes(6)) . '.eml';
-            } catch (Exception $e) {
-                // Fallback to less secure random name if random_bytes fails
-                $filename = $outDir . '/email_' . date('Ymd_His') . '_' . uniqid() . '.eml';
-            }
-            $contents = "To: $to\nSubject: $subject\n\n$message\n";
-            @file_put_contents($filename, $contents);
+    if ($success) {
+        $finishLog('sent', 'php_mail', $fallbackReason);
+        return true;
+    }
+
+    $failure = 'Mail transport failed for recipient ' . $to . ' and subject "' . $subject . '".';
+    if ($fallbackReason !== null) $failure = 'PHPMailer failed, then PHP mail failed: ' . $fallbackReason;
+    error_log('sendEmail: ' . $failure);
+    $appEnv = getenv('APP_ENV') ?: null;
+    $devFileEnabled = getenv('EMAIL_DEV_OUT') !== '0'
+        && (php_sapi_name() === 'cli' || $appEnv === 'development' || getenv('EMAIL_DEV_OUT'));
+    if ($devFileEnabled) {
+        $outDir = __DIR__ . '/../data/emails';
+        if (!is_dir($outDir) && !@mkdir($outDir, 0777, true) && !is_dir($outDir)) {
+            $finishLog('failed', 'dev_file', 'Unable to create development email directory.');
+            return false;
+        }
+        try {
+            $filename = $outDir . '/email_' . date('Ymd_His') . '_' . bin2hex(random_bytes(6)) . '.eml';
+        } catch (Throwable $e) {
+            $filename = $outDir . '/email_' . date('Ymd_His') . '_' . uniqid() . '.eml';
+        }
+        $contents = "To: $to\nSubject: $subject\n\n" . $safeBody . "\n";
+        $written = @file_put_contents($filename, $contents);
+        if ($written !== false) {
             error_log('sendEmail: wrote email to ' . $filename . ' (dev fallback)');
+            $finishLog('dev_file', 'dev_file');
             return true;
         }
+        $finishLog('failed', 'dev_file', 'Unable to write development email file.');
+        return false;
     }
-    return $success;
+
+    $finishLog('failed', 'php_mail', $failure);
+    return false;
 }
 
 /**
@@ -760,7 +930,7 @@ function setCustomerVerification(int $customerId, string $token): void
         ':token' => $token,
         ':id' => $customerId
     ]);
-    error_log('setCustomerVerification: stored token for customer id=' . $customerId . ' token=' . $token);
+    error_log('setCustomerVerification: stored verification token for customer id=' . $customerId);
 }
 
 /**
@@ -813,7 +983,10 @@ function resendVerificationToCustomerByEmail(string $email): array
     $body .= "If you did not sign up, please ignore this message.";
 
     $subject = 'Verify your Daytona Supply account';
-    $sent = sendEmail($customer['email'], $subject, $body);
+    $sent = sendEmail($customer['email'], $subject, $body, null, [
+        'event_type' => 'verification_resent',
+        'customer_id' => (int)$customer['id'],
+    ]);
     if ($sent) {
         return ['ok' => true, 'message' => 'Verification email resent. Please check your inbox.'];
     }
@@ -1185,12 +1358,164 @@ function getAllOrders(bool $includeArchived = false, bool $onlyArchived = false)
     } elseif (!$includeArchived) {
         $where = 'WHERE o.archived = 0';
     }
-    $sql = 'SELECT o.*, c.name AS customer_name, c.email AS customer_email FROM orders o ' .
+    $sql = 'SELECT o.*, c.name AS customer_name, c.business_name, c.email AS customer_email FROM orders o ' .
            'JOIN customers c ON o.customer_id = c.id ' .
            $where . ' ORDER BY o.created_at DESC';
     $stmt = $db->prepare($sql);
     $stmt->execute();
     return $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+/**
+ * Retrieve paginated email history metadata without hydrating complete bodies.
+ *
+ * @return array{rows:array,total:int,page:int,per_page:int,total_pages:int}
+ */
+function getEmailLogs(array $filters = [], int $page = 1, int $perPage = 25): array
+{
+    $db = getDb();
+    ensureEmailLogsSchema($db);
+    $perPage = max(5, min(100, $perPage));
+    $page = max(1, $page);
+    $where = [];
+    $params = [];
+
+    $query = normalizeScalar($filters['q'] ?? '', 254, '');
+    if ($query !== '') {
+        $where[] = "(to_email LIKE :q ESCAPE '\\' OR subject LIKE :q ESCAPE '\\')";
+        $params[':q'] = likeTerm($query);
+    }
+    $event = normalizeScalar($filters['event_type'] ?? '', 64, '');
+    if ($event !== '') {
+        $where[] = 'event_type = :event_type';
+        $params[':event_type'] = $event;
+    }
+    $status = normalizeScalar($filters['status'] ?? '', 16, '');
+    if (in_array($status, ['sent', 'dev_file', 'failed'], true)) {
+        $where[] = 'status = :status';
+        $params[':status'] = $status;
+    }
+    $whereSql = $where ? ' WHERE ' . implode(' AND ', $where) : '';
+
+    $count = $db->prepare('SELECT COUNT(*) FROM email_logs' . $whereSql);
+    $count->execute($params);
+    $total = (int)$count->fetchColumn();
+    $totalPages = max(1, (int)ceil($total / $perPage));
+    $page = min($page, $totalPages);
+    $offset = ($page - 1) * $perPage;
+
+    $sql = 'SELECT id, created_at, completed_at, to_email, reply_to, from_email,
+                   subject, event_type, customer_id, order_id, status, transport,
+                   attempt_number, parent_log_id, error_message,
+                   SUBSTR(body_text, 1, 180) AS body_preview
+            FROM email_logs' . $whereSql . '
+            ORDER BY created_at DESC, id DESC
+            LIMIT ' . $perPage . ' OFFSET ' . $offset;
+    $stmt = $db->prepare($sql);
+    $stmt->execute($params);
+
+    return [
+        'rows' => $stmt->fetchAll(PDO::FETCH_ASSOC),
+        'total' => $total,
+        'page' => $page,
+        'per_page' => $perPage,
+        'total_pages' => $totalPages,
+    ];
+}
+
+/**
+ * Load one complete email record for an authorized on-demand detail view.
+ */
+function getEmailLogById(int $id): ?array
+{
+    if ($id <= 0) return null;
+    $db = getDb();
+    ensureEmailLogsSchema($db);
+    $stmt = $db->prepare('SELECT * FROM email_logs WHERE id = :id');
+    $stmt->execute([':id' => $id]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $row ?: null;
+}
+
+/**
+ * Retry only a failed, safely replayable email log.
+ *
+ * @return array{success:bool,message:string,http_status:int,log_id:int|null}
+ */
+function retryFailedEmailLog(int $id): array
+{
+    $email = getEmailLogById($id);
+    if (!$email) {
+        return ['success' => false, 'message' => 'Email log not found.', 'http_status' => 404, 'log_id' => $id ?: null];
+    }
+    if ((string)$email['status'] !== 'failed') {
+        return [
+            'success' => false,
+            'message' => 'Only failed emails can be retried.',
+            'http_status' => 409,
+            'log_id' => $id,
+        ];
+    }
+    if (strpos((string)$email['body_text'], '[REDACTED]') !== false) {
+        return [
+            'success' => false,
+            'message' => 'This email contains a redacted security token. Generate a new verification or reset message instead.',
+            'http_status' => 409,
+            'log_id' => $id,
+        ];
+    }
+
+    $db = getDb();
+    $rootId = (int)($email['parent_log_id'] ?? 0);
+    if ($rootId <= 0) $rootId = $id;
+    $guard = $db->prepare(
+        "SELECT id FROM email_logs
+         WHERE parent_log_id = :root_id AND status IN ('pending', 'sent', 'dev_file')
+         ORDER BY id DESC LIMIT 1"
+    );
+    $guard->execute([':root_id' => $rootId]);
+    if ($guard->fetchColumn() !== false) {
+        return [
+            'success' => false,
+            'message' => 'A retry for this email was already queued or completed.',
+            'http_status' => 409,
+            'log_id' => $id,
+        ];
+    }
+    $attempt = $db->prepare(
+        'SELECT COALESCE(MAX(attempt_number), 1)
+         FROM email_logs
+         WHERE id = :root_id OR parent_log_id = :root_id'
+    );
+    $attempt->execute([':root_id' => $rootId]);
+    $attemptNumber = (int)$attempt->fetchColumn() + 1;
+
+    $sent = sendEmail(
+        (string)$email['to_email'],
+        (string)$email['subject'],
+        (string)$email['body_text'],
+        !empty($email['reply_to']) ? (string)$email['reply_to'] : null,
+        [
+            'event_type' => (string)($email['event_type'] ?? 'general'),
+            'customer_id' => (int)($email['customer_id'] ?? 0),
+            'order_id' => (int)($email['order_id'] ?? 0),
+            'attempt_number' => $attemptNumber,
+            'parent_log_id' => $rootId,
+        ]
+    );
+    $latestStmt = $db->prepare(
+        'SELECT id, status FROM email_logs
+         WHERE parent_log_id = :root_id AND attempt_number = :attempt_number
+         ORDER BY id DESC LIMIT 1'
+    );
+    $latestStmt->execute([':root_id' => $rootId, ':attempt_number' => $attemptNumber]);
+    $latest = $latestStmt->fetch(PDO::FETCH_ASSOC);
+    return [
+        'success' => $sent,
+        'message' => $sent ? 'Email retry completed.' : 'Email retry failed again.',
+        'http_status' => $sent ? 200 : 502,
+        'log_id' => $latest ? (int)$latest['id'] : null,
+    ];
 }
 
 /**
@@ -1213,60 +1538,23 @@ function getAllOrders(bool $includeArchived = false, bool $onlyArchived = false)
 function getProductsBySearch(string $term, ?PDO $db = null): array
 {
     $db = $db ?? getDb();
-    // Normalize term length and trim
     $term = normalizeScalar($term, 150, '');
     if ($term === '') return [];
-
-    // Fuzzy matching: compare both raw text and a normalized variant
-    // where we remove spaces, common separators, and the letter 'x'.
-    // This lets queries like "444" match "4 x 4 x 4" or "4x4x4".
-    $driver = 'generic';
-    try { $driver = $db->getAttribute(PDO::ATTR_DRIVER_NAME) ?: 'generic'; } catch (Exception $_) {}
-
-    // Build a portable normalized expression: UPPER(), REPLACE() chaining
-    // to remove spaces, '-', '/', '.', ',', and both 'x'/'X'.
-    $norm = function(string $col) use ($driver): string {
-        $expr = "UPPER(" . $col . ")";
-        foreach ([' ', 'x', 'X', '-', '/', '.', ',', '\\t'] as $rm) {
-            // In SQL string literals, backslash isn't special for SQLite/MySQL with standard settings.
-            $lit = $rm === "\\t" ? "\t" : $rm;
-            $expr = "REPLACE(" . $expr . ", '" . str_replace("'", "''", $lit) . "', '')";
-        }
-        return $expr;
-    };
-
-    $escapeChar = "\\";
-    $like = likeTerm($term);
-    $nTerm = strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string)$term));
-    $nLike = '%' . $nTerm . '%';
-    $nPrefix = $nTerm . '%';
-    $prefix = strtoupper($term) . '%';
-
-    // Build SQL with a relevance score for better ordering
-    $nName = $norm('name');
-    $nDesc = $norm('description');
-    $sql = "SELECT " . PRODUCT_PUBLIC_COLUMNS . ", ".
-           "(CASE WHEN UPPER(name) LIKE :prefix THEN 120 ELSE 0 END) + ".
-           "(CASE WHEN $nName LIKE :nprefix THEN 100 ELSE 0 END) + ".
-           "(CASE WHEN UPPER(description) LIKE :prefix THEN 60 ELSE 0 END) + ".
-           "(CASE WHEN $nDesc LIKE :nprefix THEN 50 ELSE 0 END) + ".
-           "(CASE WHEN name LIKE :like ESCAPE '$escapeChar' OR description LIKE :like ESCAPE '$escapeChar' THEN 20 ELSE 0 END) + ".
-           "(CASE WHEN $nName LIKE :nlike OR $nDesc LIKE :nlike THEN 10 ELSE 0 END) AS score ".
-           "FROM products ".
-           "WHERE name LIKE :like ESCAPE '$escapeChar' ".
-           "   OR description LIKE :like ESCAPE '$escapeChar' ".
-           "   OR $nName LIKE :nlike ".
-           "   OR $nDesc LIKE :nlike ".
-           "ORDER BY score DESC, name ASC";
-    $stmt = $db->prepare($sql);
-    $stmt->execute([
-        ':like' => $like,
-        ':nlike' => $nLike,
-        ':prefix' => $prefix,
-        ':nprefix' => $nPrefix,
-    ]);
+    $stmt = $db->query('SELECT ' . PRODUCT_PUBLIC_COLUMNS . ' FROM products WHERE is_hidden = 0 ORDER BY name ASC');
     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    return $rows;
+    $matches = [];
+    foreach ($rows as $row) {
+        $score = scoreProductSearchMatch($term, $row);
+        if ($score > 0) {
+            $row['score'] = $score;
+            $matches[] = $row;
+        }
+    }
+    usort($matches, function ($a, $b) {
+        $scoreDiff = (int)$b['score'] - (int)$a['score'];
+        return $scoreDiff !== 0 ? $scoreDiff : strcmp((string)$a['name'], (string)$b['name']);
+    });
+    return $matches;
 }
 
 // Keep the old name for backward compatibility
@@ -1302,17 +1590,78 @@ function getProductSuggestions(string $term, int $limit = 8): array
 }
 
 /**
- * Build a normalized search key removing spaces, common separators, and 'x'/'X', uppercased.
- * Useful for fuzzy comparisons like 444 vs 4x4x4 vs 4 x 4 x 4.
+ * Build a normalized search key removing separators and X when it is
+ * dimension punctuation, as in 444 vs 4x4x4.
  */
 function normalizeSearchKey(string $s): string
 {
-    $u = strtoupper($s);
-    // Remove spaces, tabs, dashes, slashes, dots, commas, and the letter X
-    $u = str_replace(["\t", ' ', '-', '/', '.', ',', 'X'], '', $u);
-    // Remove any remaining non-alphanumeric characters
-    $u = preg_replace('/[^A-Z0-9]/', '', $u);
-    return $u;
+    $u = strtoupper(trim($s));
+    // Treat the dimensions 4X4 and 444 as equivalent without stripping X
+    // from ordinary words such as "BOX".
+    $u = preg_replace('/(?<=\d)X(?=\d)/', '', $u);
+    return (string)preg_replace('/[^A-Z0-9]/', '', $u);
+}
+
+/**
+ * Return normalized tokens for order-independent search matching.
+ *
+ * @return string[]
+ */
+function getSearchTokens(string $text): array
+{
+    $normalized = mb_strtolower(trim($text));
+    $parts = preg_split('/[^[:alnum:]]+/u', $normalized, -1, PREG_SPLIT_NO_EMPTY);
+    if (!$parts) return [];
+    return array_values(array_unique(array_map('strval', $parts)));
+}
+
+/**
+ * Score a product against all query tokens. A score of zero means no match.
+ * Phrase and prefix matches retain extra weight for relevance.
+ */
+function scoreProductSearchMatch(string $query, array $product): int
+{
+    $query = trim($query);
+    if ($query === '') return 0;
+    $name = (string)($product['name'] ?? '');
+    $description = (string)($product['description'] ?? '');
+    $haystack = trim($name . ' ' . $description);
+    $tokens = getSearchTokens($query);
+    $haystackTokens = getSearchTokens($haystack);
+    $score = 0;
+
+    foreach ($tokens as $token) {
+        $matched = false;
+        foreach ($haystackTokens as $candidate) {
+            $normalizedToken = normalizeSearchKey($token);
+            $normalizedCandidate = normalizeSearchKey($candidate);
+            if (mb_stripos($candidate, $token) !== false
+                || ($normalizedToken !== '' && strpos($normalizedCandidate, $normalizedToken) !== false)
+            ) {
+                $matched = true;
+                break;
+            }
+        }
+        if (!$matched) return 0;
+        $score += 10;
+    }
+
+    $lowerQuery = mb_strtolower($query);
+    if (mb_stripos($name, $lowerQuery) === 0) $score += 160;
+    elseif (mb_stripos($name, $lowerQuery) !== false) $score += 100;
+    if (mb_stripos($description, $lowerQuery) === 0) $score += 80;
+    elseif (mb_stripos($description, $lowerQuery) !== false) $score += 50;
+
+    $normalizedQuery = normalizeSearchKey($query);
+    $normalizedName = normalizeSearchKey($name);
+    $normalizedDescription = normalizeSearchKey($description);
+    if ($normalizedQuery !== '') {
+        if (strpos($normalizedName, $normalizedQuery) === 0) $score += 140;
+        elseif (strpos($normalizedName, $normalizedQuery) !== false) $score += 40;
+        if (strpos($normalizedDescription, $normalizedQuery) === 0) $score += 60;
+        elseif (strpos($normalizedDescription, $normalizedQuery) !== false) $score += 30;
+    }
+    return $score;
 }
 
 /**
@@ -1344,35 +1693,16 @@ function buildSuggestionsFromList(string $term, array $list, int $limit = 8): ar
 {
     $term = normalizeScalar($term, 150, '');
     if ($term === '') return [];
-    $norm = normalizeSearchKey($term);
-    $upper = strtoupper($term);
     $out = [];
     foreach ($list as $p) {
         if (!empty($p['is_hidden'])) continue;
-        $name = (string)($p['name'] ?? '');
-        $desc = (string)($p['description'] ?? '');
-        $price = getProductPrice($p);
-        $score = 0;
-        if ($name !== '') {
-            if (stripos($name, $term) === 0) $score += 120;
-            if (stripos($name, $term) !== false) $score += 20;
-            $nName = normalizeSearchKey($name);
-            if ($norm !== '' && strpos($nName, $norm) === 0) $score += 100;
-            if ($norm !== '' && strpos($nName, $norm) !== false) $score += 10;
-        }
-        if ($desc !== '') {
-            if (stripos($desc, $term) === 0) $score += 60;
-            if (stripos($desc, $term) !== false) $score += 20;
-            $nDesc = normalizeSearchKey($desc);
-            if ($norm !== '' && strpos($nDesc, $norm) === 0) $score += 50;
-            if ($norm !== '' && strpos($nDesc, $norm) !== false) $score += 10;
-        }
+        $score = scoreProductSearchMatch($term, $p);
         if ($score > 0) {
             $out[] = [
                 'id' => (int)($p['id'] ?? 0),
                 'name' => getProductDisplayName($p),
                 'description' => getProductDescription($p),
-                'price' => $price,
+                'price' => getProductPrice($p),
                 'score' => $score
             ];
         }
@@ -1399,88 +1729,212 @@ function getProductSuggestionsLimited(string $term, int $limit = 8, ?PDO $db = n
     $term = normalizeScalar($term, 150, '');
     if ($term === '') return [];
 
-    $escapeChar = "\\";
-    $like = likeTerm($term);
-    $nTerm = strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string)$term));
-    $nLike = '%' . $nTerm . '%';
-    $nPrefix = $nTerm . '%';
-    $prefix = strtoupper($term) . '%';
-
-    $nName = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(UPPER(name),' ','') ,'x','') ,'X','') ,'-','') ,'/', '') ,'.','') ,',','')";
-    $nDesc = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(UPPER(description),' ','') ,'x','') ,'X','') ,'-','') ,'/', '') ,'.','') ,',','')";
-    // Build SQL; interpolate LIMIT safely after validation to avoid driver quirks
-    $sql = "SELECT id, name, description, price, ".
-           "(CASE WHEN UPPER(name) LIKE :prefix THEN 120 ELSE 0 END) + ".
-           "(CASE WHEN $nName LIKE :nprefix THEN 100 ELSE 0 END) + ".
-           "(CASE WHEN UPPER(description) LIKE :prefix THEN 60 ELSE 0 END) + ".
-           "(CASE WHEN $nDesc LIKE :nprefix THEN 50 ELSE 0 END) + ".
-           "(CASE WHEN name LIKE :like ESCAPE '$escapeChar' OR description LIKE :like ESCAPE '$escapeChar' THEN 20 ELSE 0 END) + ".
-           "(CASE WHEN $nName LIKE :nlike OR $nDesc LIKE :nlike THEN 10 ELSE 0 END) AS score ".
-           "FROM products ".
-           "WHERE is_hidden = 0 AND (".
-           "      name LIKE :like ESCAPE '$escapeChar' ".
-           "   OR description LIKE :like ESCAPE '$escapeChar' ".
-           "   OR $nName LIKE :nlike ".
-           "   OR $nDesc LIKE :nlike) ".
-           "ORDER BY score DESC, name ASC ".
-           "LIMIT $limit";
-    $stmt = $db->prepare($sql);
-    $stmt->execute([
-        ':like' => $like,
-        ':nlike' => $nLike,
-        ':prefix' => $prefix,
-        ':nprefix' => $nPrefix,
-    ]);
-    return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $stmt = $db->query(
+        'SELECT id, name, description, price, deal, deal_price, is_hidden
+         FROM products
+         WHERE is_hidden = 0
+         ORDER BY name ASC'
+    );
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $ranked = [];
+    foreach ($rows as $row) {
+        $score = scoreProductSearchMatch($term, $row);
+        if ($score > 0) {
+            $row['score'] = $score;
+            $ranked[] = $row;
+        }
+    }
+    usort($ranked, function ($a, $b) {
+        $scoreDiff = (int)$b['score'] - (int)$a['score'];
+        return $scoreDiff !== 0 ? $scoreDiff : strcmp((string)$a['name'], (string)$b['name']);
+    });
+    return array_slice($ranked, 0, $limit);
 }
 
 /**
- * Update the status of an order.  Status should be a human‑readable
- * string such as "Pending", "Approved" or "Rejected".  Manager
- * actions in the portal call this function.
- *
- * @param int $orderId
- * @param string $status
+ * Ensure the order decision metadata required for guarded transitions exists.
  */
-function updateOrderStatus(int $orderId, string $status, ?string $managerNote = null): void
+function ensureOrderDecisionSchema(PDO $db): void
 {
+    $driver = (string)$db->getAttribute(PDO::ATTR_DRIVER_NAME);
+    $columns = [];
+    if ($driver === 'sqlite') {
+        $columns = $db->query('PRAGMA table_info(orders)')->fetchAll(PDO::FETCH_ASSOC);
+        $columns = array_map(function (array $column): string {
+            return (string)$column['name'];
+        }, $columns);
+    } else {
+        $columns = $db->query('SHOW COLUMNS FROM orders')->fetchAll(PDO::FETCH_ASSOC);
+        $columns = array_map(function (array $column): string {
+            return (string)($column['Field'] ?? '');
+        }, $columns);
+    }
+
+    $definitions = [
+        'manager_note' => $driver === 'sqlite' ? 'TEXT NULL' : 'TEXT NULL',
+        'decision_request_token' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(64) NULL',
+        'decision_email_status' => $driver === 'sqlite'
+            ? "TEXT NULL DEFAULT 'pending'"
+            : "VARCHAR(16) NOT NULL DEFAULT 'pending'",
+    ];
+    foreach ($definitions as $name => $definition) {
+        if (!in_array($name, $columns, true)) {
+            $db->exec('ALTER TABLE orders ADD COLUMN ' . $name . ' ' . $definition);
+        }
+    }
+}
+
+/**
+ * Apply a single Pending -> Approved/Rejected transition and its notification.
+ * Replays carrying the same request token return the persisted result without
+ * sending another email.
+ *
+ * @return array{success:bool,transitioned:bool,idempotent:bool,message:string,http_status:int}
+ */
+function updateOrderStatus(
+    int $orderId,
+    string $status,
+    ?string $managerNote = null,
+    ?string $requestToken = null
+): array
+{
+    if (!in_array($status, ['Approved', 'Rejected'], true)) {
+        return [
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'Invalid order decision.',
+            'http_status' => 422,
+        ];
+    }
+
+    $requestToken = trim((string)$requestToken);
+    if (!preg_match('/^[A-Za-z0-9_-]{16,64}$/', $requestToken)) {
+        return [
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'Invalid request token.',
+            'http_status' => 422,
+        ];
+    }
+
     $db = getDb();
-    // Update the order status
-    $stmt = $db->prepare('UPDATE orders SET status = :status WHERE id = :id');
+    ensureOrderDecisionSchema($db);
+
+    $note = $managerNote !== null ? trim($managerNote) : '';
+    $stmt = $db->prepare(
+        "UPDATE orders
+         SET status = :status,
+             manager_note = :manager_note,
+             decision_request_token = :request_token,
+             decision_email_status = 'sending'
+         WHERE id = :id AND status = 'Pending'"
+    );
     $stmt->execute([
         ':status' => $status,
-        ':id' => $orderId
+        ':manager_note' => $note !== '' ? $note : null,
+        ':request_token' => $requestToken,
+        ':id' => $orderId,
     ]);
-    // Send a notification email to the customer about the status change
-    try {
-        // Fetch order with customer info and PO number
-        $query = $db->prepare('SELECT o.id, o.status, o.po_number, c.name AS customer_name, c.email AS customer_email FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.id = :id');
-        $query->execute([':id' => $orderId]);
-        $order = $query->fetch(PDO::FETCH_ASSOC);
-        if ($order && !empty($order['customer_email'])) {
-            $to = $order['customer_email'];
-            // Include PO number in the subject when present for quick reference
-            $poText = (!empty($order['po_number'])) ? ' (PO: ' . $order['po_number'] . ')' : '';
-            $subj = 'Your Order #' . $order['id'] . ' has been updated' . $poText;
 
-                 // Use simple ASCII dash to avoid mojibake if a client mishandles UTF-8
-                 $msg = "Hello " . $order['customer_name'] . ",\n\n" .
-                     "Your order #" . $order['id'] . (!empty($poText) ? ' - PO: ' . $order['po_number'] : '') . " has been " . strtolower($status) . ".\n";
-
-            // If the manager left a note, place it directly under the status line
-            if ($managerNote && trim($managerNote) !== '') {
-                $msg .= "\nMessage from our team:\n" . trim($managerNote) . "\n";
-            }
-
-            // Continue with account login prompt and thank-you footer
-            $msg .= "\nYou can log in to your account to view the details.\n\n";
-            $msg .= "Thank you for shopping with us.";
-            sendEmail($to, $subj, $msg);
-        }
-    } catch (Exception $e) {
-        // Log but do not interrupt order status change on email failure
-        error_log('updateOrderStatus email error: ' . $e->getMessage());
+    $query = $db->prepare(
+        'SELECT o.id, o.customer_id, o.status, o.po_number, o.manager_note, o.decision_request_token,
+                o.decision_email_status, c.name AS customer_name, c.business_name,
+                c.email AS customer_email
+         FROM orders o
+         JOIN customers c ON o.customer_id = c.id
+         WHERE o.id = :id'
+    );
+    $query->execute([':id' => $orderId]);
+    $order = $query->fetch(PDO::FETCH_ASSOC);
+    if (!$order) {
+        return [
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'Order not found.',
+            'http_status' => 404,
+        ];
     }
+
+    $transitioned = (int)$stmt->rowCount() === 1;
+    if (!$transitioned) {
+        $sameRequest = hash_equals((string)($order['decision_request_token'] ?? ''), $requestToken)
+            && (string)$order['status'] === $status;
+        if ($sameRequest) {
+            $emailState = (string)($order['decision_email_status'] ?? '');
+            return [
+                'success' => $emailState === 'sent',
+                'transitioned' => false,
+                'idempotent' => true,
+                'message' => $emailState === 'sent'
+                    ? 'This order decision and email were already completed.'
+                    : 'This request was already applied, but its email result could not be retried safely.',
+                'http_status' => $emailState === 'sent' ? 200 : 409,
+            ];
+        }
+        return [
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'Only a pending order can be approved or rejected; this order has changed already.',
+            'http_status' => 409,
+        ];
+    }
+
+    $emailState = 'failed';
+    $emailSent = false;
+    try {
+        if (empty($order['customer_email'])) {
+            throw new RuntimeException('The customer does not have an email address.');
+        }
+
+        $identity = formatCustomerIdentity($order);
+        $poText = !empty($order['po_number']) ? ' (PO: ' . $order['po_number'] . ')' : '';
+        $subject = 'Your Order #' . $order['id'] . ' has been updated' . $poText;
+        $message = 'Hello ' . $identity . ",\n\n"
+            . 'Your order #' . $order['id']
+            . (!empty($poText) ? ' - PO: ' . $order['po_number'] : '')
+            . ' has been ' . strtolower($status) . ".\n";
+        if ($note !== '') {
+            $message .= "\nMessage from our team:\n" . $note . "\n";
+        }
+        $message .= "\nYou can log in to your account to view the details.\n\n";
+        $message .= 'Thank you for shopping with us.';
+
+        $emailSent = sendEmail((string)$order['customer_email'], $subject, $message, null, [
+            'event_type' => strtolower($status) === 'approved' ? 'order_approved' : 'order_rejected',
+            'customer_id' => (int)($order['customer_id'] ?? 0),
+            'order_id' => $orderId,
+        ]);
+        if (!$emailSent) {
+            throw new RuntimeException('The customer notification could not be delivered.');
+        }
+        $emailState = 'sent';
+    } catch (Throwable $e) {
+        error_log('updateOrderStatus email error for order ' . $orderId . ': ' . $e->getMessage());
+    }
+
+    $emailUpdate = $db->prepare(
+        'UPDATE orders SET decision_email_status = :email_status
+         WHERE id = :id AND decision_request_token = :request_token'
+    );
+    $emailUpdate->execute([
+        ':email_status' => $emailState,
+        ':request_token' => $requestToken,
+        ':id' => $orderId,
+    ]);
+
+    return [
+        'success' => $emailSent,
+        'transitioned' => true,
+        'idempotent' => false,
+        'message' => $emailSent
+            ? 'Order ' . strtolower($status) . ' and customer notified.'
+            : 'Order ' . strtolower($status) . ', but the customer notification failed. The order will not be retried automatically.',
+        'http_status' => $emailSent ? 200 : 502,
+    ];
 }
 
 /**

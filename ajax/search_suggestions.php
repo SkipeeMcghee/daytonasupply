@@ -6,13 +6,17 @@
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/functions.php';
 
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
 header('Content-Type: application/json');
 
 try {
     $q = isset($_GET['q']) ? (string)$_GET['q'] : '';
     $q = normalizeScalar($q, 150, '');
     if ($q === '' || mb_strlen($q) < 2) {
-        echo json_encode(['success' => true, 'suggestions' => []]);
+        echo json_encode(['success' => true, 'query' => $q, 'suggestions' => []]);
         exit;
     }
     // APCu cache for snappy results on repeated prefixes
@@ -50,8 +54,9 @@ try {
     // Prevent caching by intermediaries; suggestions are transient
     header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     header('Pragma: no-cache');
-    echo json_encode(['success' => true, 'suggestions' => $out]);
-} catch (Exception $e) {
+    echo json_encode(['success' => true, 'query' => $q, 'suggestions' => $out]);
+} catch (Throwable $e) {
+    error_log('search_suggestions error: ' . $e->getMessage());
     http_response_code(500);
     echo json_encode(['success' => false, 'error' => 'Server error']);
 }

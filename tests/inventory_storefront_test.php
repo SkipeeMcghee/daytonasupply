@@ -35,8 +35,8 @@ function storefrontRequest($path, $loggedIn = false, $post = null)
     return [(int) $match[1], $html, $http_response_header];
 }
 
-$fixture = tempnam(sys_get_temp_dir(), 'daytona_inventory_');
-unlink($fixture);
+$fixture = rtrim(sys_get_temp_dir(), '\\/') . DIRECTORY_SEPARATOR
+    . 'daytona_inventory_' . bin2hex(random_bytes(8));
 mkdir($fixture, 0700);
 foreach (['web', 'web/includes', 'web/ajax', 'web/api', 'web/assets', 'web/data', 'sessions', 'config'] as $dir) {
     mkdir($fixture . '/' . $dir);
@@ -148,6 +148,16 @@ try {
         storefrontAssert($status === 200 && strpos($html, '"qty"') === false && strpos($html, 'cat-stock') === false,
             'Guest secondary path leaked inventory: ' . $path);
     }
+    list($status, $guestSuggestions) = storefrontRequest('/ajax/search_suggestions.php?q=TEST');
+    $guestSuggestions = json_decode($guestSuggestions, true);
+    storefrontAssert($status === 200 && !empty($guestSuggestions['suggestions'])
+        && $guestSuggestions['suggestions'][0]['price'] === null,
+        'Guest search suggestions exposed prices.');
+    list($status, $customerSuggestions) = storefrontRequest('/ajax/search_suggestions.php?q=TEST', true);
+    $customerSuggestions = json_decode($customerSuggestions, true);
+    storefrontAssert($status === 200 && !empty($customerSuggestions['suggestions'])
+        && $customerSuggestions['suggestions'][0]['price'] !== null,
+        'Customer search suggestions omitted prices.');
     $db = new PDO('sqlite:' . $fixture . '/catalog.sqlite');
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $before = $db->query('SELECT qty, qty_updated_at FROM products ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);

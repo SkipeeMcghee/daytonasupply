@@ -36,6 +36,31 @@ CREATE TABLE IF NOT EXISTS customers (
     UNIQUE KEY uq_customers_email (email)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS email_logs (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at DATETIME NULL,
+    to_email VARCHAR(255) NOT NULL,
+    reply_to VARCHAR(255) NULL,
+    from_email VARCHAR(255) NOT NULL,
+    subject TEXT NOT NULL,
+    body_text MEDIUMTEXT NOT NULL,
+    event_type VARCHAR(64) NOT NULL DEFAULT 'general',
+    customer_id INT NULL,
+    order_id INT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    transport VARCHAR(16) NOT NULL DEFAULT 'none',
+    attempt_number INT NOT NULL DEFAULT 1,
+    parent_log_id BIGINT NULL,
+    error_message TEXT NULL,
+    KEY idx_email_logs_created (created_at, id),
+    KEY idx_email_logs_to_email (to_email(191)),
+    KEY idx_email_logs_event_created (event_type, created_at),
+    KEY idx_email_logs_status_created (status, created_at),
+    KEY idx_email_logs_customer_created (customer_id, created_at),
+    KEY idx_email_logs_order_created (order_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS products (
     id INT AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
@@ -72,6 +97,11 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     -- archived flag: 0 = active, 1 = archived
     archived TINYINT(1) NOT NULL DEFAULT 0,
+    manager_note TEXT NULL,
+    decision_request_token VARCHAR(64) NULL,
+    decision_email_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    -- purchase order number captured from checkout
+    po_number VARCHAR(255) NULL,
     -- FK to customers table
     CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE,
     -- index on customer_id to improve lookups

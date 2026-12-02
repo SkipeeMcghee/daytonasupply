@@ -79,23 +79,264 @@ document.addEventListener('DOMContentLoaded', function () {
 		}
 	}, true);
 
-	// --- Manager portal approve/reject prompt ---
-	document.body.addEventListener('click', function (e) {
-		var target = e.target;
-		if (target.matches && target.matches('a.action-approve, a.action-reject')) {
-			e.preventDefault();
-			var url = target.getAttribute('href');
-			var isApprove = target.classList.contains('action-approve');
-			var promptLabel = isApprove ? 'Additional Details (optional):' : 'Reason Why (optional):';
-			var note = prompt(promptLabel);
-			if (note !== null) {
-				var sep = url.indexOf('?') === -1 ? '?' : '&';
-				window.location = url + sep + 'manager_note=' + encodeURIComponent(note);
-			} else {
-				window.location = url;
-			}
+	// --- Manager order decision dialog and durable draft state ---
+	(function initOrderDecisionDialog(){
+		var dialog = document.getElementById('orderDecisionDialog');
+		var form = document.getElementById('orderDecisionForm');
+		if (!dialog || !form || typeof dialog.showModal !== 'function') return;
+		var orderIdInput = document.getElementById('orderDecisionId');
+		var decisionInput = document.getElementById('orderDecisionValue');
+		var tokenInput = document.getElementById('orderDecisionRequestToken');
+		var noteInput = document.getElementById('orderDecisionNote');
+		var summary = document.getElementById('orderDecisionSummary');
+		var submitButton = document.getElementById('orderDecisionSubmit');
+		var feedback = document.getElementById('orderDecisionFeedback');
+		var storagePrefix = 'daytona-order-decision:';
+		var openKey = 'daytona-order-decision:open';
+
+		function readStorage(key){
+			try { return sessionStorage.getItem(key); } catch(e){ return null; }
 		}
-	});
+		function writeStorage(key, value){
+			try { sessionStorage.setItem(key, value); } catch(e){}
+		}
+		function removeStorage(key){
+			try { sessionStorage.removeItem(key); } catch(e){}
+		}
+		function draftKey(orderId, decision){ return storagePrefix + orderId + ':' + decision; }
+		function requestToken(){
+			if (window.crypto && window.crypto.getRandomValues) {
+				var bytes = new Uint8Array(16);
+				window.crypto.getRandomValues(bytes);
+				return Array.prototype.map.call(bytes, function(value){ return ('0' + value.toString(16)).slice(-2); }).join('');
+			}
+			return 'req_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12);
+		}
+		function parseDraft(key){
+			var raw = readStorage(key);
+			if (!raw) return null;
+			try { return JSON.parse(raw); } catch(e){ removeStorage(key); return null; }
+		}
+		function setFeedback(message, isError){
+			feedback.textContent = message || '';
+			feedback.classList.toggle('is-error', !!isError);
+			feedback.hidden = !message;
+		}
+		function saveDraft(){
+			var key = draftKey(orderIdInput.value, decisionInput.value);
+			writeStorage(key, JSON.stringify({
+				orderId: orderIdInput.value,
+				decision: decisionInput.value,
+				note: noteInput.value,
+				requestToken: tokenInput.value
+			}));
+			writeStorage(openKey, JSON.stringify({
+				orderId: orderIdInput.value,
+				decision: decisionInput.value
+			}));
+		}
+		function openDecision(orderId, decision){
+			var key = draftKey(orderId, decision);
+			var draft = parseDraft(key);
+			orderIdInput.value = String(orderId);
+			decisionInput.value = decision;
+			noteInput.value = draft && typeof draft.note === 'string' ? draft.note : '';
+			tokenInput.value = draft && /^[A-Za-z0-9_-]{16,64}$/.test(draft.requestToken || '')
+				? draft.requestToken : requestToken();
+			summary.textContent = 'Order #' + orderId + ' — ' + (decision === 'approve' ? 'Approved' : 'Rejected');
+			submitButton.textContent = decision === 'approve' ? 'Confirm Approval' : 'Confirm Rejection';
+			submitButton.classList.toggle('is-reject', decision === 'reject');
+			submitButton.disabled = false;
+			setFeedback('', false);
+			saveDraft();
+			if (!dialog.open) dialog.showModal();
+			setTimeout(function(){ noteInput.focus(); }, 0);
+		}
+		function closeDecision(){
+			removeStorage(openKey);
+			if (dialog.open) dialog.close();
+		}
+
+		document.body.addEventListener('click', function(e){
+			var trigger = e.target.closest ? e.target.closest('[data-order-decision]') : null;
+			if (!trigger || trigger.disabled) return;
+			e.preventDefault();
+			openDecision(trigger.getAttribute('data-order-id'), trigger.getAttribute('data-order-decision'));
+		});
+		noteInput.addEventListener('input', saveDraft);
+		form.querySelector('.order-decision-close').addEventListener('click', closeDecision);
+		form.querySelector('.order-decision-cancel').addEventListener('click', closeDecision);
+		dialog.addEventListener('cancel', function(e){ e.preventDefault(); closeDecision(); });
+		dialog.addEventListener('click', function(e){ if (e.target === dialog) closeDecision(); });
+		form.addEventListener('submit', function(e){
+			e.preventDefault();
+			saveDraft();
+			submitButton.disabled = true;
+			setFeedback('Submitting the order decision…', false);
+			var data = new FormData(form);
+			fetch(form.action, {
+				method: 'POST',
+				body: data,
+				credentials: 'same-origin',
+				headers: {'X-Requested-With': 'XMLHttpRequest'}
+			}).then(function(response){
+				return response.text().then(function(text){
+					var payload = {};
+					try { payload = text ? JSON.parse(text) : {}; } catch(ignore){}
+					if (!response.ok) {
+						throw {payload: payload, status: response.status};
+					}
+					return payload;
+				});
+			}).then(function(payload){
+				removeStorage(draftKey(orderIdInput.value, decisionInput.value));
+				removeStorage(openKey);
+				setFeedback(payload.message || 'Order decision saved.', false);
+				window.location.reload();
+			}).catch(function(error){
+				var payload = error && error.payload ? error.payload : {};
+				submitButton.disabled = false;
+				setFeedback(payload.message || 'Unable to save the order decision. Please try again.', true);
+			});
+		});
+
+		var reopened = parseDraft(openKey);
+		if (reopened && reopened.orderId && reopened.decision) {
+			var matchingButton = document.querySelector(
+				'[data-order-id="' + String(reopened.orderId).replace(/[^0-9]/g, '') +
+				'"][data-order-decision="' + (reopened.decision === 'approve' ? 'approve' : 'reject') + '"]'
+			);
+			if (matchingButton) openDecision(reopened.orderId, reopened.decision);
+			else removeStorage(openKey);
+		}
+	})();
+
+	// --- Manager email history detail and failed-only retry dialogs ---
+	(function initManagerEmailHistory(){
+		var detailDialog = document.getElementById('emailDetailDialog');
+		var retryDialog = document.getElementById('emailRetryDialog');
+		if (!detailDialog || !retryDialog) return;
+		var detailFields = {
+			event: document.getElementById('emailDetailEvent'),
+			date: document.getElementById('emailDetailDate'),
+			recipient: document.getElementById('emailDetailRecipient'),
+			subject: document.getElementById('emailDetailSubject'),
+			from: document.getElementById('emailDetailFrom'),
+			replyTo: document.getElementById('emailDetailReplyTo'),
+			transport: document.getElementById('emailDetailTransport'),
+			status: document.getElementById('emailDetailStatus'),
+			error: document.getElementById('emailDetailError'),
+			body: document.getElementById('emailDetailBody'),
+			loading: document.getElementById('emailDetailLoading')
+		};
+		function setDetailText(field, value, fallback){
+			field.textContent = (value === null || value === undefined || value === '') ? (fallback || '—') : String(value);
+		}
+		function closeDialog(dialog){ if (dialog.open) dialog.close(); }
+		function showEmail(id){
+			Object.keys(detailFields).forEach(function(key){
+				if (key !== 'loading') setDetailText(detailFields[key], '');
+			});
+			detailFields.error.hidden = true;
+			detailFields.body.textContent = '';
+			detailFields.loading.hidden = false;
+			detailFields.loading.textContent = 'Loading email…';
+			if (!detailDialog.open) detailDialog.showModal();
+			fetch('managerportal.php?section=emails&email_detail=' + encodeURIComponent(id), {
+				credentials: 'same-origin',
+				headers: {'Accept': 'application/json'}
+			}).then(function(response){
+				return response.json().then(function(payload){
+					if (!response.ok || !payload.success) throw new Error(payload.message || 'Unable to load email.');
+					return payload.email;
+				});
+			}).then(function(email){
+				setDetailText(detailFields.event, email.event_type);
+				setDetailText(detailFields.date, email.created_at);
+				setDetailText(detailFields.recipient, email.to_email);
+				setDetailText(detailFields.subject, email.subject);
+				setDetailText(detailFields.from, email.from_email);
+				setDetailText(detailFields.replyTo, email.reply_to);
+				setDetailText(detailFields.transport, email.transport);
+				setDetailText(detailFields.status, email.status);
+				detailFields.body.textContent = email.body_text || '';
+				detailFields.error.textContent = email.error_message || '';
+				detailFields.error.hidden = !email.error_message;
+				detailFields.loading.hidden = true;
+			}).catch(function(error){
+				detailFields.loading.hidden = false;
+				detailFields.loading.textContent = error.message || 'Unable to load email.';
+			});
+		}
+
+		document.querySelectorAll('.email-view-button').forEach(function(button){
+			button.addEventListener('click', function(){ showEmail(button.getAttribute('data-email-id')); });
+		});
+		detailDialog.querySelector('.email-detail-close').addEventListener('click', function(){ closeDialog(detailDialog); });
+		detailDialog.addEventListener('cancel', function(e){ e.preventDefault(); closeDialog(detailDialog); });
+		detailDialog.addEventListener('click', function(e){ if (e.target === detailDialog) closeDialog(detailDialog); });
+		document.getElementById('emailCopyBody').addEventListener('click', function(){
+			var body = detailFields.body.textContent || '';
+			if (navigator.clipboard && navigator.clipboard.writeText) {
+				navigator.clipboard.writeText(body).catch(function(){});
+				return;
+			}
+			var textarea = document.createElement('textarea');
+			textarea.value = body;
+			textarea.style.position = 'fixed';
+			textarea.style.opacity = '0';
+			document.body.appendChild(textarea);
+			textarea.select();
+			document.execCommand('copy');
+			document.body.removeChild(textarea);
+		});
+
+		var retryForm = document.getElementById('emailRetryForm');
+		var retryId = document.getElementById('emailRetryId');
+		var retrySubmit = document.getElementById('emailRetrySubmit');
+		var retryFeedback = document.getElementById('emailRetryFeedback');
+		function closeRetry(){
+			if (retrySubmit.disabled) return;
+			closeDialog(retryDialog);
+		}
+		document.querySelectorAll('.email-retry-button').forEach(function(button){
+			button.addEventListener('click', function(){
+				retryId.value = button.getAttribute('data-email-id');
+				retryFeedback.hidden = true;
+				retryFeedback.textContent = '';
+				retryFeedback.classList.remove('is-error');
+				retrySubmit.disabled = false;
+				if (!retryDialog.open) retryDialog.showModal();
+			});
+		});
+		retryDialog.querySelector('.email-retry-cancel').addEventListener('click', closeRetry);
+		retryDialog.addEventListener('cancel', function(e){ e.preventDefault(); closeRetry(); });
+		retryDialog.addEventListener('click', function(e){ if (e.target === retryDialog) closeRetry(); });
+		retryForm.addEventListener('submit', function(e){
+			e.preventDefault();
+			retrySubmit.disabled = true;
+			retryFeedback.hidden = false;
+			retryFeedback.textContent = 'Retrying email…';
+			fetch(retryForm.action, {
+				method: 'POST',
+				body: new FormData(retryForm),
+				credentials: 'same-origin',
+				headers: {'X-Requested-With': 'XMLHttpRequest'}
+			}).then(function(response){
+				return response.json().then(function(payload){
+					if (!response.ok || !payload.success) throw payload;
+					return payload;
+				});
+			}).then(function(payload){
+				retryFeedback.textContent = payload.message || 'Email retry completed.';
+				window.location.reload();
+			}).catch(function(error){
+				retrySubmit.disabled = false;
+				retryFeedback.textContent = error && error.message ? error.message : 'Unable to retry email.';
+				retryFeedback.classList.add('is-error');
+			});
+		});
+	})();
 
 	// --- Sort buttons for manager lists (client-side) ---
 	document.body.addEventListener('click', function (e) {
@@ -406,25 +647,47 @@ document.addEventListener('DOMContentLoaded', function () {
 		var list = document.createElement('div');
 		list.className = 'search-suggestions';
 		list.setAttribute('role','listbox');
+		list.id = 'search-suggestions-list';
 		list.hidden = true;
 		(wrap || form || document.body).appendChild(list);
+		input.setAttribute('aria-controls', list.id);
+		input.setAttribute('aria-expanded', 'false');
 
 		var selIndex = -1; // keyboard selection index
 		var items = []; // current suggestion items [{el,data}]
-		var lastQuery = null;
 		var pending = null;
 		var debounceTimer = null;
+		var requestSequence = 0;
 
 		function clearList(){
 			list.innerHTML=''; items=[]; selIndex=-1; list.hidden = true;
+			input.setAttribute('aria-expanded', 'false');
+			input.removeAttribute('aria-activedescendant');
+		}
+		function abortPending(){
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+			requestSequence++;
+			if (pending) {
+				try { pending.abort(); } catch(e){}
+				pending = null;
+			}
+		}
+		function cancelSuggestions(){
+			abortPending();
+			clearList();
 		}
 		function render(itemsData){
+			selIndex = -1;
+			input.removeAttribute('aria-activedescendant');
 			list.innerHTML = '';
 			items = [];
 			itemsData.forEach(function(it, idx){
 				var row = document.createElement('div');
 				row.className = 'search-suggestion';
 				row.setAttribute('role','option');
+				row.id = list.id + '-option-' + idx;
+				row.setAttribute('aria-selected', 'false');
 				row.setAttribute('data-index', String(idx));
 				var priceHtml = (it.price !== null && it.price !== undefined) ? (' · $' + escapeHtml(it.price)) : '';
 				row.innerHTML = '<div class="ss-title">' + escapeHtml(it.description || it.name || '') + '</div>' +
@@ -438,20 +701,28 @@ document.addEventListener('DOMContentLoaded', function () {
 				items.push({ el: row, data: it });
 			});
 			list.hidden = items.length === 0;
+			input.setAttribute('aria-expanded', items.length > 0 ? 'true' : 'false');
 		}
 		function escapeHtml(s){ return (s||'').replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[c]); }); }
 		function highlight(idx){
-			for (var i=0;i<items.length;i++){ items[i].el.classList.toggle('active', i===idx); }
+			for (var i=0;i<items.length;i++){
+				items[i].el.classList.toggle('active', i===idx);
+				items[i].el.setAttribute('aria-selected', i===idx ? 'true' : 'false');
+			}
 			selIndex = idx;
 			if (idx>=0 && items[idx]) {
+				input.setAttribute('aria-activedescendant', items[idx].el.id);
 				var r = items[idx].el.getBoundingClientRect();
 				var lr = list.getBoundingClientRect();
 				if (r.bottom > lr.bottom) list.scrollTop += (r.bottom - lr.bottom);
 				if (r.top < lr.top) list.scrollTop -= (lr.top - r.top);
+			} else {
+				input.removeAttribute('aria-activedescendant');
 			}
 		}
 		function fetchSuggestions(q){
-			if (pending) { try { pending.abort(); } catch(e){} pending = null; }
+			abortPending();
+			var sequence = requestSequence;
 			var xhr = new XMLHttpRequest(); pending = xhr;
 			var suggestUrl = input.getAttribute('data-suggest-url');
 			if (!suggestUrl || suggestUrl === '') {
@@ -464,21 +735,30 @@ document.addEventListener('DOMContentLoaded', function () {
 			xhr.open('GET', suggestUrl + '?q=' + encodeURIComponent(q));
 			xhr.timeout = 6000; // 6s safety timeout for slow environments
 			xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-			xhr.onreadystatechange = function(){ if (xhr.readyState === 4){ pending = null; try {
-				var json = JSON.parse(xhr.responseText||'{}');
-				if (json && json.success) { render(json.suggestions || []); }
-				else { clearList(); }
-			} catch(e){ clearList(); } } };
-			xhr.ontimeout = function(){ pending = null; /* keep UI responsive */ };
+			xhr.onload = function(){
+				if (sequence !== requestSequence || pending !== xhr) return;
+				pending = null;
+				if ((input.value || '').trim() !== q.trim() || xhr.status < 200 || xhr.status >= 300) {
+					clearList();
+					return;
+				}
+				try {
+					var json = JSON.parse(xhr.responseText||'{}');
+					if (json && json.success && json.query === q) { render(json.suggestions || []); }
+					else { clearList(); }
+				} catch(e){ clearList(); }
+			};
+			xhr.onerror = function(){ if (sequence === requestSequence && pending === xhr) { pending = null; clearList(); } };
+			xhr.ontimeout = function(){ if (sequence === requestSequence && pending === xhr) { pending = null; clearList(); } };
 			xhr.send();
 		}
 		input.setAttribute('autocomplete', 'off');
 		input.addEventListener('input', function(){
 			var q = input.value || '';
-			if (q.trim().length < 2) { clearList(); lastQuery = null; return; }
-			// Always allow re-fetch even for same text; rely on debounce and abort
-			lastQuery = q;
-			clearTimeout(debounceTimer);
+			abortPending();
+			clearList();
+			if (q.trim().length < 2) return;
+			q = q.trim();
 			debounceTimer = setTimeout(function(){ fetchSuggestions(q); }, 120);
 		});
 		// If input regains focus with existing text, trigger suggestions immediately
@@ -490,15 +770,17 @@ document.addEventListener('DOMContentLoaded', function () {
 			}
 		});
 		input.addEventListener('keydown', function(e){
+			if (e.key === 'Escape') { e.preventDefault(); cancelSuggestions(); return; }
 			if (list.hidden) return;
 			if (e.key === 'ArrowDown') { e.preventDefault(); highlight(Math.min(items.length-1, selIndex+1)); }
 			else if (e.key === 'ArrowUp') { e.preventDefault(); highlight(Math.max(0, selIndex-1)); }
 			else if (e.key === 'Enter') {
-				if (selIndex >= 0 && items[selIndex]) { e.preventDefault(); window.location.href = items[selIndex].data.url; clearList(); }
+				if (selIndex >= 0 && items[selIndex]) { e.preventDefault(); window.location.href = items[selIndex].data.url; cancelSuggestions(); }
 			}
-			else if (e.key === 'Escape') { clearList(); }
 		});
-		document.addEventListener('click', function(e){ if (!list.hidden && !list.contains(e.target) && e.target !== input) clearList(); });
+		document.addEventListener('click', function(e){
+			if (!list.contains(e.target) && e.target !== input) cancelSuggestions();
+		});
 	})();
 
 	// --- Order collapse/expand toggles on account page ---

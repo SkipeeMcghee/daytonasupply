@@ -61,7 +61,7 @@ if (empty($_SESSION['manager_csrf'])) {
     $_SESSION['manager_csrf'] = bin2hex(random_bytes(24));
 }
 
-$managerSections = ['orders', 'customers', 'products', 'categories'];
+$managerSections = ['orders', 'customers', 'products', 'categories', 'emails'];
 $requestedSection = strtolower(trim((string)($_POST['section'] ?? $_GET['section'] ?? 'orders')));
 $managerSection = in_array($requestedSection, $managerSections, true) ? $requestedSection : 'orders';
 
@@ -69,6 +69,106 @@ function managerPortalUrl(string $section, array $params = [], string $fragment 
 {
     $params = ['section' => $section] + $params;
     return 'managerportal.php?' . http_build_query($params) . ($fragment !== '' ? '#' . rawurlencode($fragment) : '');
+}
+
+function managerDecisionResponse(array $result, bool $ajax): void
+{
+    if ($ajax) {
+        http_response_code((int)$result['http_status']);
+        header('Content-Type: application/json');
+        echo json_encode($result);
+        exit;
+    }
+    $_SESSION['manager_notice'] = [
+        'success' => !empty($result['success']),
+        'message' => (string)$result['message'],
+    ];
+    header('Location: ' . managerPortalUrl('orders'));
+    exit;
+}
+
+if (isset($_GET['email_detail'])) {
+    $email = getEmailLogById((int)$_GET['email_detail']);
+    header('Content-Type: application/json');
+    if (!$email) {
+        http_response_code(404);
+        echo json_encode(['success' => false, 'message' => 'Email log not found.']);
+    } else {
+        echo json_encode(['success' => true, 'email' => $email]);
+    }
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['retry_email_log'])) {
+    $ajax = strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest';
+    $csrfToken = (string)($_POST['csrf_token'] ?? '');
+    if (!hash_equals((string)$_SESSION['manager_csrf'], $csrfToken)) {
+        $retryResult = [
+            'success' => false,
+            'message' => 'Your manager session expired. Refresh the page and try again.',
+            'http_status' => 403,
+        ];
+    } else {
+        $retryResult = retryFailedEmailLog((int)$_POST['retry_email_log']);
+    }
+    if ($ajax) {
+        http_response_code((int)$retryResult['http_status']);
+        header('Content-Type: application/json');
+        echo json_encode($retryResult);
+        exit;
+    }
+    $_SESSION['email_retry_notice'] = $retryResult;
+    $emailReturnParams = array_filter([
+        'email_q' => normalizeScalar($_POST['email_q'] ?? '', 254, ''),
+        'email_event' => normalizeScalar($_POST['email_event'] ?? '', 64, ''),
+        'email_status' => normalizeScalar($_POST['email_status'] ?? '', 16, ''),
+        'email_page' => max(1, (int)($_POST['email_page'] ?? 1)),
+    ], function ($value) { return $value !== '' && $value !== 1; });
+    header('Location: ' . managerPortalUrl('emails', $emailReturnParams));
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['order_decision'])) {
+    $ajax = strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest';
+    $csrfToken = (string)($_POST['csrf_token'] ?? '');
+    if (!hash_equals((string)$_SESSION['manager_csrf'], $csrfToken)) {
+        managerDecisionResponse([
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'Your manager session expired. Refresh the page and try again.',
+            'http_status' => 403,
+        ], $ajax);
+    }
+
+    $orderId = (int)($_POST['order_id'] ?? 0);
+    $decision = (string)($_POST['order_decision'] ?? '');
+    $decision = $decision === 'approve' ? 'Approved' : ($decision === 'reject' ? 'Rejected' : '');
+    if ($orderId <= 0 || $decision === '') {
+        managerDecisionResponse([
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'Invalid order decision.',
+            'http_status' => 422,
+        ], $ajax);
+    }
+    $note = normalizeScalar($_POST['manager_note'] ?? '', 1024, '');
+    $requestToken = normalizeScalar($_POST['request_token'] ?? '', 64, '');
+    try {
+        $decisionResult = updateOrderStatus($orderId, $decision, $note, $requestToken);
+    } catch (Throwable $e) {
+        $errorRef = substr(hash('sha256', (string)$orderId . ':' . microtime(true)), 0, 8);
+        error_log('manager order decision error [' . $errorRef . ']: ' . $e->getMessage());
+        $decisionResult = [
+            'success' => false,
+            'transitioned' => false,
+            'idempotent' => false,
+            'message' => 'The order decision could not be saved. Contact support with reference ' . $errorRef . '.',
+            'http_status' => 500,
+        ];
+    }
+    managerDecisionResponse($decisionResult, $ajax);
 }
 
 // Handle bulk verify/unverify/delete for customers
@@ -126,22 +226,17 @@ if (isset($_GET['unverify_customer'])) {
     exit;
 }
 
-// Approve or reject orders
-if (isset($_GET['approve_order'])) {
-    $orderId = (int)$_GET['approve_order'];
-    $note = isset($_GET['manager_note']) ? normalizeScalar($_GET['manager_note'], 1024, '') : null;
-    updateOrderStatus($orderId, 'Approved', $note);
-    $filterParams = isset($_GET['filter']) ? ['filter' => (string)$_GET['filter']] : [];
-    header('Location: ' . managerPortalUrl('orders', $filterParams, 'order-' . $orderId));
-    exit;
+if (isset($_GET['approve_order']) || isset($_GET['reject_order'])) {
+    http_response_code(405);
+    header('Allow: POST');
+    exit('Order decisions must be submitted with the manager confirmation form.');
 }
-if (isset($_GET['reject_order'])) {
-    $orderId = (int)$_GET['reject_order'];
-    $note = isset($_GET['manager_note']) ? normalizeScalar($_GET['manager_note'], 1024, '') : null;
-    updateOrderStatus($orderId, 'Rejected', $note);
-    $filterParams = isset($_GET['filter']) ? ['filter' => (string)$_GET['filter']] : [];
-    header('Location: ' . managerPortalUrl('orders', $filterParams, 'order-' . $orderId));
-    exit;
+
+if (isset($_SESSION['manager_notice'])) {
+    $managerDecisionNotice = $_SESSION['manager_notice'];
+    unset($_SESSION['manager_notice']);
+} else {
+    $managerDecisionNotice = null;
 }
 
 // Archive or unarchive orders
@@ -428,6 +523,10 @@ $inventoryManagerNotice = '';
 $inventoryManagerNoticeError = false;
 $inventoryBackupAvailable = false;
 $inventoryBackupDate = '';
+$emailFilters = ['q' => '', 'event_type' => '', 'status' => ''];
+$emailPage = 1;
+$emailResult = ['rows' => [], 'total' => 0, 'page' => 1, 'per_page' => 25, 'total_pages' => 1];
+$emailRetryNotice = null;
 
 if ($managerSection === 'orders') {
     $orders = getAllOrders(false, $filter === 'archived');
@@ -476,6 +575,16 @@ if ($managerSection === 'orders') {
             $categoryAssignments[(int)$assignmentRow['category_id']][] = (string)$assignmentRow['product_sku'];
         }
     }
+} elseif ($managerSection === 'emails') {
+    $emailFilters = [
+        'q' => normalizeScalar($_GET['email_q'] ?? '', 254, ''),
+        'event_type' => normalizeScalar($_GET['email_event'] ?? '', 64, ''),
+        'status' => normalizeScalar($_GET['email_status'] ?? '', 16, ''),
+    ];
+    $emailPage = max(1, (int)($_GET['email_page'] ?? 1));
+    $emailResult = getEmailLogs($emailFilters, $emailPage, 25);
+    $emailRetryNotice = $_SESSION['email_retry_notice'] ?? null;
+    unset($_SESSION['email_retry_notice']);
 }
 
 $categoryManagerData = [
@@ -498,7 +607,7 @@ require_once __DIR__ . '/includes/header.php';
 
 <nav class="manager-subnav" aria-label="Manager portal sections">
     <div class="manager-subnav-inner">
-        <?php foreach (['orders' => 'Orders', 'customers' => 'Customers', 'products' => 'Products', 'categories' => 'Categories'] as $sectionKey => $sectionLabel): ?>
+        <?php foreach (['orders' => 'Orders', 'customers' => 'Customers', 'products' => 'Products', 'categories' => 'Categories', 'emails' => 'Emails'] as $sectionKey => $sectionLabel): ?>
             <a href="<?= htmlspecialchars(managerPortalUrl($sectionKey)) ?>"<?= $managerSection === $sectionKey ? ' class="is-active" aria-current="page"' : '' ?>><?= htmlspecialchars($sectionLabel) ?></a>
         <?php endforeach; ?>
     </div>
@@ -517,6 +626,11 @@ require_once __DIR__ . '/includes/header.php';
 <?php if ($managerSection === 'orders'): ?>
 <section id="orders-section">
     <h3>Orders</h3>
+    <?php if ($managerDecisionNotice): ?>
+        <div class="order-decision-notice<?= !empty($managerDecisionNotice['success']) ? '' : ' is-error' ?>" role="status">
+            <?= htmlspecialchars((string)($managerDecisionNotice['message'] ?? '')) ?>
+        </div>
+    <?php endif; ?>
     <?php
         // Friendly heading describing which list is shown
         $filterLabels = [
@@ -553,9 +667,10 @@ require_once __DIR__ . '/includes/header.php';
     </div>
     <?php foreach ($orders as $order): ?>
     <?php $isCollapsed = $showArchived ? true : false; ?>
+    <?php $customerIdentity = formatCustomerIdentity($order); ?>
     <div id="order-<?php echo $order['id']; ?>" class="order-group<?php echo $isCollapsed ? ' is-collapsed' : ''; ?>">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-    <div><strong>Order #<?php echo $order['id']; ?></strong> — <?php echo htmlspecialchars(date('n/j/Y g:i A', strtotime($order['created_at']))); ?><?php if (!empty($order['po_number'])): ?> <span class="order-po">PO: <?php echo htmlspecialchars($order['po_number']); ?></span><?php endif; ?> by <?php echo htmlspecialchars((getCustomerById((int)$order['customer_id'])['name'] ?? 'Unknown')); ?></div>
+    <div><strong>Order #<?php echo $order['id']; ?></strong> — <?php echo htmlspecialchars(date('n/j/Y g:i A', strtotime($order['created_at']))); ?><?php if (!empty($order['po_number'])): ?> <span class="order-po">PO: <?php echo htmlspecialchars($order['po_number']); ?></span><?php endif; ?> by <?php echo htmlspecialchars($customerIdentity !== '' ? $customerIdentity : 'Unknown'); ?></div>
         <div><span class="order-toggle" role="button" tabindex="0" aria-expanded="<?php echo $isCollapsed ? 'false' : 'true'; ?>" data-order="<?php echo $order['id']; ?>" data-collapsed="<?php echo $isCollapsed ? '1' : '0'; ?>" style="cursor:pointer;color:#0d6efd;font-weight:600;"><?php echo $isCollapsed ? 'Expand' : 'Collapse'; ?></span></div>
     </div>
     <table class="admin-table order-items" data-order="<?php echo $order['id']; ?>" style="<?php echo $isCollapsed ? 'display:none;' : ''; ?>">
@@ -572,7 +687,6 @@ require_once __DIR__ . '/includes/header.php';
             <th>Actions</th>
         </tr>
         <?php
-            $cust = getCustomerById((int)$order['customer_id']);
             $items = getOrderItems((int)$order['id']);
             $orderTotal = 0.0;
         ?>
@@ -606,7 +720,7 @@ require_once __DIR__ . '/includes/header.php';
                     <?php if ($firstItem): ?>
                         <td><?php echo $order['id']; ?></td>
                         <td><?php echo htmlspecialchars(date('n/j/Y g:i A', strtotime($order['created_at']))); ?></td>
-                        <td><?php echo htmlspecialchars($cust['name'] ?? 'Unknown'); ?></td>
+                        <td><?php echo htmlspecialchars($customerIdentity !== '' ? $customerIdentity : 'Unknown'); ?></td>
                     <?php else: ?>
                         <td></td>
                         <td></td>
@@ -631,8 +745,14 @@ require_once __DIR__ . '/includes/header.php';
                         // Preserve the current filter in action links so returning view is consistent
                         $filterParam = $filter ? '&filter=' . urlencode($filter) : '';
                     ?>
-                    <a class="action-btn action-approve small" href="?section=orders&amp;approve_order=<?php echo $order['id']; ?><?php echo $filterParam; ?>">Approve</a>
-                    <a class="action-btn action-reject small" href="?section=orders&amp;reject_order=<?php echo $order['id']; ?><?php echo $filterParam; ?>">Reject</a>
+                    <?php if (strcasecmp((string)$order['status'], 'Pending') === 0): ?>
+                        <button type="button" class="action-btn action-approve small"
+                                data-order-id="<?php echo (int)$order['id']; ?>"
+                                data-order-decision="approve">Approve</button>
+                        <button type="button" class="action-btn action-reject small"
+                                data-order-id="<?php echo (int)$order['id']; ?>"
+                                data-order-decision="reject">Reject</button>
+                    <?php endif; ?>
                     <?php if (!empty($order['archived']) && $order['archived'] == 1): ?>
                         <a class="action-btn action-unarchive small" href="?section=orders&amp;unarchive_order=<?php echo $order['id']; ?><?php echo $filterParam; ?>">Unarchive</a>
                     <?php else: ?>
@@ -646,6 +766,29 @@ require_once __DIR__ . '/includes/header.php';
     </table>
     </div>
     <?php endforeach; ?>
+    <dialog class="order-decision-dialog" id="orderDecisionDialog" aria-labelledby="orderDecisionTitle">
+        <form id="orderDecisionForm" method="post" action="managerportal.php">
+            <input type="hidden" name="section" value="orders">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars((string)$_SESSION['manager_csrf']) ?>">
+            <input type="hidden" name="order_id" id="orderDecisionId">
+            <input type="hidden" name="order_decision" id="orderDecisionValue">
+            <input type="hidden" name="request_token" id="orderDecisionRequestToken">
+            <div class="order-decision-dialog-head">
+                <div>
+                    <h4 id="orderDecisionTitle">Confirm order decision</h4>
+                    <p id="orderDecisionSummary"></p>
+                </div>
+                <button type="button" class="order-decision-close" aria-label="Close order decision dialog">&times;</button>
+            </div>
+            <label class="order-decision-label" for="orderDecisionNote">Additional information</label>
+            <textarea id="orderDecisionNote" name="manager_note" rows="5" maxlength="1024"></textarea>
+            <div class="order-decision-notice" id="orderDecisionFeedback" role="status" hidden></div>
+            <div class="order-decision-actions">
+                <button type="button" class="action-btn small order-decision-cancel">Cancel</button>
+                <button type="submit" class="action-btn small" id="orderDecisionSubmit">Confirm</button>
+            </div>
+        </form>
+    </dialog>
     <script>
     // Order collapse/expand toggler; archived view starts collapsed
     (function(){
@@ -1198,6 +1341,7 @@ require_once __DIR__ . '/includes/header.php';
 </section>
 <?php endif; ?>
 <?php if ($managerSection === 'categories') include __DIR__ . '/includes/manager_categories.php'; ?>
+<?php if ($managerSection === 'emails') include __DIR__ . '/includes/manager_emails.php'; ?>
     <!-- Back to top -->
     <div id="backToTopWrap" class="back-to-top-wrap" aria-hidden="true">
         <span class="back-to-top-label">Return To Top</span>
