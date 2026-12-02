@@ -63,6 +63,52 @@ try {
         'Punctuated tokens did not match.'
     );
     workflowAssert(normalizeSearchKey('4x4x4') === '444', 'Dimension normalization changed.');
+    $dimensionProduct = [
+        'id' => 20,
+        'name' => 'SBO-1015',
+        'description' => 'RSC 4 x 4 x 4 32ECT',
+        'price' => 0.35,
+        'is_hidden' => 0,
+    ];
+    foreach (['444', '4x4x4', '4 x 4 x 4', 'RSC 4 x 4 x 4 32ECT'] as $dimensionQuery) {
+        workflowAssert(
+            scoreProductSearchMatch($dimensionQuery, $dimensionProduct) > 0
+                && count(buildSuggestionsFromList($dimensionQuery, [$dimensionProduct], 8)) === 1,
+            'Dimension query did not match: ' . $dimensionQuery
+        );
+    }
+    workflowAssert(
+        scoreProductSearchMatch('4×4×4', $dimensionProduct)
+            >= scoreProductSearchMatch('444', $dimensionProduct),
+        'Multiplication-sign dimensions were not normalized or ranked.'
+    );
+    $dimensionRanking = buildSuggestionsFromList('444', [
+        ['id' => 21, 'name' => 'SBO-1025', 'description' => 'RSC 4 x 4 x 12 32ECT', 'price' => 1.43],
+        $dimensionProduct,
+        ['id' => 22, 'name' => 'MISC-444', 'description' => 'Generic code 444', 'price' => 2.00],
+    ], 8);
+    workflowAssert(!empty($dimensionRanking) && (int)$dimensionRanking[0]['id'] === 20,
+        'Structured 4 x 4 x 4 matching did not outrank a loose numeric code match.');
+    workflowAssert(scoreProductSearchMatch('444', [
+        'name' => 'SBO-1025',
+        'description' => 'RSC 4 x 4 x 12 32ECT',
+    ]) === 0, 'Compact 444 matched a different dimension sequence.');
+    workflowAssert(scoreProductSearchMatch('1286', [
+        'name' => 'BOX-1286',
+        'description' => 'RSC 12 x 8 x 6 32ECT',
+    ]) > 0, 'Compact multi-digit dimensions did not match.');
+    workflowAssert(scoreProductSearchMatch('6x4x4', [
+        'name' => 'BOX-644',
+        'description' => 'RSC 6 x 4 x 4 32ECT',
+    ]) > 0, 'Compact mixed dimensions did not match.');
+    workflowAssert(scoreProductSearchMatch('6x4x4', [
+        'name' => 'BOX-464',
+        'description' => 'RSC 4 x 6 x 4 32ECT',
+    ]) === 0, 'Dimension matching ignored numeric order.');
+    workflowAssert(scoreProductSearchMatch('32ECT', $dimensionProduct) > 0
+        && scoreProductSearchMatch('SBO-1015', $dimensionProduct) > 0
+        && scoreProductSearchMatch('RSC', $dimensionProduct) > 0,
+        'Alphanumeric and SKU matching regressed.');
 
     $cachedMatches = buildSuggestionsFromList('tape red', [
         ['id' => 1, 'name' => 'OTHER', 'description' => 'blue packing tape', 'price' => 1],

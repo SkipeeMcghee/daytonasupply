@@ -1616,6 +1616,51 @@ function getSearchTokens(string $text): array
 }
 
 /**
+ * Extract ordered box/dimension sequences without changing ordinary text.
+ *
+ * @return array<int,array{raw:string,canonical:string,compact:string}>
+ */
+function extractSearchDimensions(string $text): array
+{
+    $pattern = '~(?<![[:alnum:]])\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?){1,}(?![[:alnum:]])~iu';
+    if (!preg_match_all($pattern, $text, $matches)) return [];
+
+    $dimensions = [];
+    foreach ($matches[0] as $raw) {
+        $parts = preg_split('/\s*[x×]\s*/iu', trim((string)$raw), -1, PREG_SPLIT_NO_EMPTY);
+        if (!$parts || count($parts) < 2) continue;
+        $normalizedParts = [];
+        foreach ($parts as $part) {
+            $number = (string)$part;
+            if (strpos($number, '.') !== false) {
+                $number = rtrim(rtrim($number, '0'), '.');
+            }
+            $normalizedParts[] = $number === '' ? '0' : $number;
+        }
+        $canonical = implode('x', $normalizedParts);
+        $compact = strpos($canonical, '.') === false
+            ? (string)preg_replace('/[^0-9]/', '', $canonical)
+            : '';
+        $dimensions[$canonical] = [
+            'raw' => trim((string)$raw),
+            'canonical' => $canonical,
+            'compact' => $compact,
+        ];
+    }
+    return array_values($dimensions);
+}
+
+/**
+ * Remove dimension sequences so their separators and repeated numbers do not
+ * distort ordinary token matching.
+ */
+function removeSearchDimensions(string $text): string
+{
+    $pattern = '~(?<![[:alnum:]])\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?){1,}(?![[:alnum:]])~iu';
+    return trim((string)preg_replace($pattern, ' ', $text));
+}
+
+/**
  * Score a product against all query tokens. A score of zero means no match.
  * Phrase and prefix matches retain extra weight for relevance.
  */
@@ -1626,9 +1671,46 @@ function scoreProductSearchMatch(string $query, array $product): int
     $name = (string)($product['name'] ?? '');
     $description = (string)($product['description'] ?? '');
     $haystack = trim($name . ' ' . $description);
-    $tokens = getSearchTokens($query);
+    $queryDimensions = extractSearchDimensions($query);
+    $candidateDimensions = extractSearchDimensions($haystack);
+    $candidateCanonical = array_fill_keys(array_map(function (array $dimension): string {
+        return $dimension['canonical'];
+    }, $candidateDimensions), true);
+    $candidateCompact = array_fill_keys(array_values(array_filter(array_map(function (array $dimension): string {
+        return $dimension['compact'];
+    }, $candidateDimensions))), true);
+
+    $dimensionScore = 0;
+    $matchedAliasTokens = [];
+    foreach ($queryDimensions as $queryDimension) {
+        $matched = false;
+        if (isset($candidateCanonical[$queryDimension['canonical']])) {
+            $dimensionScore += 1000;
+            $matched = true;
+        } elseif (isset($candidateCompact[$queryDimension['compact']])) {
+            $dimensionScore += 900;
+            $matched = true;
+        }
+        if (!$matched) return 0;
+    }
+
+    $allQueryTokens = getSearchTokens($query);
+    foreach ($allQueryTokens as $queryToken) {
+        if (strlen($queryToken) < 3 || !ctype_digit($queryToken)) continue;
+        if (isset($candidateCompact[$queryToken])) {
+            $matchedAliasTokens[$queryToken] = true;
+            $dimensionScore += 950;
+        }
+    }
+
+    $tokens = getSearchTokens(removeSearchDimensions($query));
+    if ($matchedAliasTokens) {
+        $tokens = array_values(array_filter($tokens, function (string $token) use ($matchedAliasTokens): bool {
+            return !isset($matchedAliasTokens[$token]);
+        }));
+    }
     $haystackTokens = getSearchTokens($haystack);
-    $score = 0;
+    $score = $dimensionScore;
 
     foreach ($tokens as $token) {
         $matched = false;

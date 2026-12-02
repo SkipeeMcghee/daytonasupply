@@ -7981,3 +7981,15 @@
 #1 C:\xampp\htdocs\daytonasupply\managerportal.php(443): getDb()
 #2 C:\Users\STAFF\AppData\Local\Temp\dts-inline-9b8cb065f56f4bdca1d83b8b0d31943c\render.php(3): require('C:\\xampp\\htdocs...')
 #3 {main}
+[2026-12-02T22:12:45+01:00] getDb mysql connection failed (17dd59ade01b): SQLSTATE[HY000] [2002] No connection could be made because the target machine actively refused it
+#0 C:\xampp\htdocs\daytonasupply\includes\db.php(65): PDO->__construct('mysql:host=loca...', 'brian', Object(SensitiveParameterValue))
+#1 C:\xampp\htdocs\daytonasupply\includes\categories.php(75): getDb()
+#2 C:\xampp\htdocs\daytonasupply\includes\categories.php(84): getCategoryGroups(false)
+#3 C:\xampp\htdocs\daytonasupply\tests\categories_smoke.php(11): getCategoryTree(false)
+#4 {main}
+[2026-12-02T22:14:42+01:00] getDb mysql connection failed (30167d5fbdf3): SQLSTATE[HY000] [2002] No connection could be made because the target machine actively refused it
+#0 C:\xampp\htdocs\daytonasupply\includes\db.php(65): PDO->__construct('mysql:host=loca...', 'brian', Object(SensitiveParameterValue))
+#1 C:\xampp\htdocs\daytonasupply\includes\categories.php(75): getDb()
+#2 C:\xampp\htdocs\daytonasupply\includes\categories.php(84): getCategoryGroups(false)
+#3 C:\xampp\htdocs\daytonasupply\tests\categories_smoke.php(11): getCategoryTree(false)
+#4 {main}
